@@ -18,6 +18,7 @@ import {
   stripePattern,
   type Blend,
   type Flute,
+  type InkMask,
   type InkStyle,
   type Layer,
   type Source,
@@ -87,6 +88,31 @@ function addInk(pattern: StipplePattern): StipplePattern {
 function removeInk(pattern: StipplePattern, ink: string): StipplePattern {
   const {[ink]: _, ...inks} = pattern.inks;
   return {...pattern, inks, layers: pattern.layers.filter((layer) => layer.ink !== ink)};
+}
+
+/* ---------- Masks ---------- */
+
+function setMasks(pattern: StipplePattern, ink: string, update: (masks: InkMask[]) => InkMask[]): StipplePattern {
+  return setInk(pattern, ink, {masks: update(resolveInk(pattern, ink).masks)});
+}
+
+/**
+ * Gives every ink's masks the position and size of `to`, so parts of one
+ * picture cut out as separate masks (a logo's shapes, say) line up again.
+ */
+function alignMasks(pattern: StipplePattern, to: InkMask): StipplePattern {
+  return Object.keys(pattern.inks).reduce(
+    (p, ink) => setMasks(p, ink, (masks) => masks.map((m) => ({...m, x: to.x ?? 0, y: to.y ?? 0, height: to.height ?? 2}))),
+    pattern,
+  );
+}
+
+/** A name for a new mask image: "a-mask", then "a-mask2", … */
+function freeMaskName(pattern: StipplePattern, ink: string) {
+  const taken = new Set(Object.keys(pattern.inks).flatMap((name) => resolveInk(pattern, name).masks.map((m) => m.image)));
+  let name = `${ink}-mask`;
+  for (let n = 2; taken.has(name); n++) name = `${ink}-mask${n}`;
+  return name;
 }
 
 /* ---------- Layers ---------- */
@@ -162,8 +188,12 @@ const MAX_IMAGE_SIDE = 1600;
 
 /** Reads a picked file into image-source densities (dark and opaque = dense). */
 async function loadImage(file: File): Promise<StippleImage> {
-  const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
+  const isSvg = file.type === 'image/svg+xml' || /\.svg$/i.test(file.name);
+  const bitmap = isSvg ? await svgBitmap(file) : await createImageBitmap(file);
+  // Vectors are drawn at full size, however small they say they are.
+  const scale = isSvg
+    ? MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height)
+    : Math.min(1, MAX_IMAGE_SIDE / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
   const canvas = document.createElement('canvas');
@@ -173,6 +203,22 @@ async function loadImage(file: File): Promise<StippleImage> {
   ctx.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
   return imageDensities(width, height, ctx.getImageData(0, 0, width, height).data);
+}
+
+/** Rasterises an SVG file (createImageBitmap can't read SVG everywhere). */
+async function svgBitmap(file: File): Promise<ImageBitmap> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const width = img.naturalWidth || 1000;
+    const height = img.naturalHeight || 1000;
+    const scale = MAX_IMAGE_SIDE / Math.max(width, height);
+    return await createImageBitmap(img, {resizeWidth: Math.round(width * scale), resizeHeight: Math.round(height * scale)});
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /** Placeholder images until you pick your own: a soft disc for ink 1, a ring for ink 2. */
@@ -349,27 +395,29 @@ function Group({title, children}: {title: string; children: ReactNode}) {
 function CentreHandles({
   pattern,
   onMove,
+  onMoveMask,
 }: {
   pattern: StipplePattern;
   onMove: (index: number, x: number, y: number) => void;
+  onMoveMask: (ink: string, index: number, x: number, y: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const drag = (index: number) => (event: React.PointerEvent<HTMLButtonElement>) => {
+  const drag = (move: (x: number, y: number) => void) => (event: React.PointerEvent<HTMLButtonElement>) => {
     const box = ref.current?.getBoundingClientRect();
     if (!box) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    const move = (e: PointerEvent) => {
+    const onPointer = (e: PointerEvent) => {
       const unit = box.height / 2;
       const x = (e.clientX - box.left - box.width / 2) / unit;
       const y = (e.clientY - box.top - box.height / 2) / unit;
-      onMove(index, Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000);
+      move(Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000);
     };
     const target = event.currentTarget;
     const up = () => {
-      target.removeEventListener('pointermove', move);
+      target.removeEventListener('pointermove', onPointer);
       target.removeEventListener('pointerup', up);
     };
-    target.addEventListener('pointermove', move);
+    target.addEventListener('pointermove', onPointer);
     target.addEventListener('pointerup', up);
   };
   return (
@@ -386,11 +434,29 @@ function CentreHandles({
               top: `calc(50% + ${layer.source.y ?? 0} * 50cqh)`,
               background: inkColor(pattern, layer.ink),
             }}
-            onPointerDown={drag(index)}
+            onPointerDown={drag((x, y) => onMove(index, x, y))}
           >
             {index + 1}
           </button>
         ),
+      )}
+      {Object.keys(pattern.inks).flatMap((ink, number) =>
+        resolveInk(pattern, ink).masks.map((mask, index) => (
+          <button
+            key={`${ink}-mask-${index}`}
+            type="button"
+            aria-label={`Move mask ${index + 1} of ink ${number + 1}`}
+            className="ks-stipple-handle ks-stipple-handle-mask"
+            style={{
+              left: `calc(50% + ${mask.x ?? 0} * 50cqh)`,
+              top: `calc(50% + ${mask.y ?? 0} * 50cqh)`,
+              borderColor: inkColor(pattern, ink),
+            }}
+            onPointerDown={drag((x, y) => onMoveMask(ink, index, x, y))}
+          >
+            M
+          </button>
+        )),
       )}
     </div>
   );
@@ -612,6 +678,73 @@ function InkCard({
           />
         )}
       </Group>
+      <Group title="Masks">
+        {style.masks.map((mask, i) => {
+          const update = (patch: Partial<InkMask>) =>
+            commit(setMasks(pattern, ink, (masks) => masks.map((m, j) => (j === i ? {...m, ...patch} : m))));
+          const image = layerProps.images[mask.image];
+          return (
+            <div key={i} className="ks-stipple-layer">
+              <div className="ks-stipple-row ks-stipple-row-between">
+                <Text size="sm" weight="medium">
+                  Mask {i + 1}
+                </Text>
+                <Button
+                  label="Remove mask"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => commit(setMasks(pattern, ink, (masks) => masks.filter((_, j) => j !== i)))}
+                />
+              </div>
+              <label className="ks-stipple-field">
+                <Text size="sm" color="secondary">
+                  {layerProps.imageNames[mask.image] ?? 'pick a monochrome image or SVG (dark = the shape)'}
+                  {image ? ` (${image.width}×${image.height})` : ''}
+                </Text>
+                <input
+                  type="file"
+                  accept="image/*,.svg"
+                  onChange={(event) => layerProps.onPickImage(mask.image, event.target.files?.[0])}
+                />
+              </label>
+              <Select
+                label="Keep this ink's dots"
+                value={mask.keep ?? 'inside'}
+                options={[
+                  ['inside', 'inside the shape'],
+                  ['outside', 'outside the shape'],
+                ]}
+                onChange={(keep) => update({keep})}
+              />
+              <Slider label="Size" value={mask.height ?? 2} min={0.1} max={6} step={0.01} onChange={(height) => update({height})} />
+              <Slider label="X" value={mask.x ?? 0} min={-3} max={3} step={0.005} onChange={(x) => update({x})} />
+              <Slider label="Y" value={mask.y ?? 0} min={-1.5} max={1.5} step={0.005} onChange={(y) => update({y})} />
+              <Slider
+                label="Strength"
+                value={mask.strength ?? 1}
+                min={0}
+                max={1}
+                step={0.05}
+                onChange={(strength) => update({strength})}
+              />
+              <Button
+                label="Match all masks to this one"
+                size="sm"
+                variant="secondary"
+                onClick={() => commit(alignMasks(pattern, mask))}
+              />
+            </div>
+          );
+        })}
+        <Button
+          label="Add mask"
+          size="sm"
+          variant="secondary"
+          onClick={() =>
+            commit(setMasks(pattern, ink, (masks) => [...masks, {image: freeMaskName(pattern, ink), x: 0, y: 0, height: 1, keep: 'inside'}]))
+          }
+        />
+      </Group>
       <Group title="Layers">
         {layers.map((index) => (
           <LayerControls key={index} pattern={pattern} index={index} canRemove={layers.length > 1} {...layerProps} />
@@ -644,7 +777,9 @@ export function StipplePage() {
   // Bitmaps live outside the JSON (they would swamp it); image sources name them.
   const [images, setImages] = useState<Record<string, StippleImage>>(placeholderImages);
   const [imageNames, setImageNames] = useState<Record<string, string>>({});
-  const usesImages = pattern.layers.some((layer) => layer.source.type === 'image');
+  const usesImages =
+    pattern.layers.some((layer) => layer.source.type === 'image') ||
+    Object.keys(pattern.inks).some((ink) => resolveInk(pattern, ink).masks.length > 0);
   const drawn = useMemo(() => (usesImages ? {...pattern, images} : pattern), [pattern, images, usesImages]);
   const pickImage = async (name: string, file: File | undefined) => {
     if (!file) return;
@@ -705,7 +840,15 @@ export function StipplePage() {
           }}
         >
           <StippleCanvas pattern={drawn} className="ks-stipple-canvas" />
-          {showHandles && <CentreHandles pattern={pattern} onMove={moveCentre} />}
+          {showHandles && (
+            <CentreHandles
+              pattern={pattern}
+              onMove={moveCentre}
+              onMoveMask={(ink, index, x, y) =>
+                commit(setMasks(pattern, ink, (masks) => masks.map((m, j) => (j === index ? {...m, x, y} : m))))
+              }
+            />
+          )}
         </div>
         <div className="ks-stipple-row">
           <Button label={exporting ? 'Exporting…' : 'Export PNG'} isDisabled={exporting} onClick={exportPng} />
@@ -724,8 +867,9 @@ export function StipplePage() {
         </div>
         <Text as="p" display="block" color="secondary">
           Each ink has its own colour, dots and layers. A layer reads its density from a radial or linear gradient or
-          a monochrome image (dark or opaque = dense), optionally seen through fluted glass; an ink's layers combine
-          before its dots are placed. Later inks paint over earlier ones. Drag the numbered handles to move a layer's
+          a monochrome image (dark or opaque = dense), optionally seen through fluted glass; an ink's layers combine,
+          then its masks (image or SVG shapes with their own position and size: the square handles) keep its dots
+          inside or outside each shape. Later inks paint over earlier ones. Drag the numbered handles to move a layer's
           centre. One pattern unit is half the image height. Exports are 3000 px tall with a transparent background,
           as one PNG, or one PNG per ink (a zip, or from an ink's card) that line up exactly when stacked. Images are
           not part of the JSON.

@@ -29,6 +29,7 @@ export function resolveInk(pattern, ink) {
         seed: style.seed ?? pattern.seed ?? 1,
         points: style.points ?? pattern.points ?? 'grid',
         blend: style.blend ?? pattern.blend ?? 'screen',
+        masks: style.masks ?? [],
     };
 }
 /** An ink's colour. */
@@ -195,6 +196,29 @@ function compileInk(layers, ink, blend, images) {
         return d;
     };
 }
+/** Applies an ink's masks to its density function. */
+export function masked(density, masks, images) {
+    // A mask whose image isn't loaded (yet) cuts nothing.
+    const usable = masks.filter((mask) => images?.[mask.image]?.width);
+    if (!usable.length)
+        return density;
+    const parts = usable.map((mask) => {
+        const read = compileSource({ type: 'image', image: mask.image, x: mask.x, y: mask.y, height: mask.height }, images);
+        const outside = mask.keep === 'outside';
+        const strength = mask.strength ?? 1;
+        // How much density passes where the mask image reads m (0 light … 1 dark).
+        return (x, y) => {
+            const m = read(x, y);
+            return 1 - strength * (outside ? m : 1 - m);
+        };
+    });
+    return (x, y) => {
+        let d = density(x, y);
+        for (let i = 0; i < parts.length && d > 0; i++)
+            d *= parts[i](x, y);
+        return d;
+    };
+}
 /** "a" and "b", then any other inks the layers use, in order of appearance. */
 const inkNames = (layers) => [...new Set(['a', 'b', ...layers.map((layer) => layer.ink)])];
 /**
@@ -228,7 +252,7 @@ export function stipple(pattern, bounds, emit) {
     const names = Object.keys(pattern.inks);
     const styles = names.map((name) => resolveInk(pattern, name));
     const used = new Set(layers.map((layer) => layer.ink));
-    const inks = names.map((name, k) => used.has(name) ? compileInk(layers, name, styles[k].blend, pattern.images) : undefined);
+    const inks = names.map((name, k) => used.has(name) ? masked(compileInk(layers, name, styles[k].blend, pattern.images), styles[k].masks, pattern.images) : undefined);
     // One pass per ink, each on its own points ("a" is pass 0, "b" pass 1) ...
     const passes = pattern.sampling === 'shared' ? [-1] : names.map((_, index) => index);
     const d = new Array(names.length).fill(0);

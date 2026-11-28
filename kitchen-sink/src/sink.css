@@ -602,3 +602,9 @@ body {
   border-radius: var(--radius-element, 4px);
   background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
 }
+.ks-stipple-handle-mask {
+  border-radius: 3px;
+  border: 2px solid;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+}

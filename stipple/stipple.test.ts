@@ -351,3 +351,44 @@ describe('per-ink settings', () => {
     expect(collect(styled, -1, -1, 1, 1).map(key)).toEqual(collect(base, -1, -1, 1, 1).map(key));
   });
 });
+
+describe('ink masks', () => {
+  // Fills the whole frame with ink a; the mask is dark on its left half only.
+  const base: StipplePattern = {
+    ...imagePattern,
+    spacing: 0.02,
+    inks: {a: '#000'},
+    layers: [{ink: 'a', source: {type: 'linear', angle: 0, from: -10, to: -9}}],
+    images: {half: {width: 2, height: 1, data: [255, 0]}},
+  };
+  const withMask = (mask: object) => ({...base, inks: {a: {color: '#000', masks: [{image: 'half', height: 1, ...mask}]}}});
+  const dots = (pattern: StipplePattern) => collect(pattern, -1, -0.5, 1, 0.5);
+
+  it('keeps an ink only inside, or only outside, the mask', () => {
+    const inside = dots(withMask({keep: 'inside'}));
+    expect(inside.length).toBeGreaterThan(100);
+    expect(inside.filter((dot) => dot.x > 0.5)).toHaveLength(0);
+    const outside = dots(withMask({keep: 'outside'}));
+    expect(outside.length).toBeGreaterThan(100);
+    expect(outside.filter((dot) => dot.x < -0.5)).toHaveLength(0);
+  });
+
+  it('moves and scales the mask on its own', () => {
+    // Half a unit tall (so one unit wide) and centred at x = 0.75: dark from x = 0.25,
+    // fading out between the two pixel centres (0.5 to 1).
+    const moved = dots(withMask({keep: 'inside', x: 0.75, height: 0.5}));
+    expect(moved.filter((dot) => dot.x < 0.2 || dot.x > 1 || Math.abs(dot.y) > 0.26)).toHaveLength(0);
+    expect(moved.length).toBeGreaterThan(20);
+  });
+
+  it('lets some density through below full strength, and does nothing without a bitmap', () => {
+    const full = dots(base).filter((dot) => dot.x > 0.5).length;
+    const half = dots(withMask({keep: 'inside', strength: 0.5})).filter((dot) => dot.x > 0.5).length;
+    expect(half).toBeGreaterThan(0.3 * full);
+    expect(half).toBeLessThan(0.7 * full);
+    for (const keep of ['inside', 'outside']) {
+      const missing = {...withMask({keep}), images: {}};
+      expect(dots(missing).map(key)).toEqual(dots(base).map(key));
+    }
+  });
+});

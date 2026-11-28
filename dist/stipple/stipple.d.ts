@@ -98,6 +98,8 @@ export type Layer = {
  */
 export type InkStyle = {
     color: string;
+    /** Cut this ink's density by shapes, after its layers combine (see InkMask). */
+    masks?: InkMask[];
     spacing?: number;
     radius?: number;
     jitter?: number;
@@ -105,6 +107,21 @@ export type InkStyle = {
     seed?: number;
     points?: 'grid' | 'blue-noise';
     blend?: Blend;
+};
+/**
+ * A stencil for one ink: a monochrome image placed on the page (not through
+ * the ink's warps), centred on `x`, `y` and `height` pattern units tall. With
+ * `keep: "inside"` the ink only shows where the image is dark (or opaque),
+ * with "outside" only where it is light; `strength` below 1 lets some of the
+ * cut-away density through. An ink's masks multiply.
+ */
+export type InkMask = {
+    image: string;
+    x?: number;
+    y?: number;
+    height?: number;
+    keep?: 'inside' | 'outside';
+    strength?: number;
 };
 export type StipplePattern = {
     layers: Layer[];
@@ -145,7 +162,9 @@ export type StipplePattern = {
 };
 export type Densities = Record<Ink, number>;
 /** An ink's settings with the pattern's filled in where the ink sets none. */
-export type ResolvedInk = Required<InkStyle>;
+export type ResolvedInk = Required<Omit<InkStyle, 'masks'>> & {
+    masks: InkMask[];
+};
 /** The colour and dot settings an ink is drawn with. */
 export declare function resolveInk(pattern: StipplePattern, ink: Ink): ResolvedInk;
 /** An ink's colour. */
@@ -161,6 +180,8 @@ export declare function layerAt(layer: Layer, x: number, y: number, images?: Rec
  */
 export declare function imageDensities(width: number, height: number, rgba: ArrayLike<number>): StippleImage;
 export type Blend = 'screen' | 'max' | 'multiply';
+/** Applies an ink's masks to its density function. */
+export declare function masked(density: (x: number, y: number) => number, masks: InkMask[], images?: Record<string, StippleImage>): (x: number, y: number) => number;
 /**
  * Ink densities (0–1 each) at a page point in pattern units, centre at the
  * origin. Layers of the same ink combine by `blend`: "screen" overlays them
