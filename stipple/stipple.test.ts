@@ -247,6 +247,8 @@ describe('image sources', () => {
     expect(layerAt(layer, -0.5, 0)).toBe(0);
     const inverted: Layer = {...layer, source: {type: 'image', image: 'half', height: 2, invert: true}};
     expect(layerAt(inverted, 0.5, 0.5, images)).toBe(1);
+    // Outside the image is blank paper, so inverted it is full.
+    expect(layerAt(inverted, -1.5, 0, images)).toBe(1);
   });
 
   it('places and scales the image', () => {
@@ -352,43 +354,46 @@ describe('per-ink settings', () => {
   });
 });
 
-describe('ink masks', () => {
-  // Fills the whole frame with ink a; the mask is dark on its left half only.
-  const base: StipplePattern = {
-    ...imagePattern,
-    spacing: 0.02,
-    inks: {a: '#000'},
-    layers: [{ink: 'a', source: {type: 'linear', angle: 0, from: -10, to: -9}}],
-    images: {half: {width: 2, height: 1, data: [255, 0]}},
-  };
-  const withMask = (mask: object) => ({...base, inks: {a: {color: '#000', masks: [{image: 'half', height: 1, ...mask}]}}});
-  const dots = (pattern: StipplePattern) => collect(pattern, -1, -0.5, 1, 0.5);
+describe('layer blend modes', () => {
+  // The base fills the frame; the stencil is dark (dense) on its left half only.
+  const base: Layer = {ink: 'a', source: {type: 'linear', angle: 0, from: -10, to: -9}};
+  const images = {half: {width: 2, height: 1, data: [255, 0]}};
+  const stencil = (extra: Partial<Layer> = {}, invert = false): Layer => ({
+    ink: 'a',
+    source: {type: 'image', image: 'half', height: 1, invert},
+    ...extra,
+  });
+  const pattern = (layers: Layer[]): StipplePattern => ({...imagePattern, spacing: 0.02, inks: {a: '#000'}, layers, images});
+  const dots = (layers: Layer[]) => collect(pattern(layers), -1, -0.5, 1, 0.5);
 
-  it('keeps an ink only inside, or only outside, the mask', () => {
-    const inside = dots(withMask({keep: 'inside'}));
+  it('brighten keeps the ink only where the picture is dark: a stencil', () => {
+    const inside = dots([base, stencil({blend: 'brighten'})]);
     expect(inside.length).toBeGreaterThan(100);
     expect(inside.filter((dot) => dot.x > 0.5)).toHaveLength(0);
-    const outside = dots(withMask({keep: 'outside'}));
-    expect(outside.length).toBeGreaterThan(100);
+    // With the picture inverted, only outside the shape.
+    const outside = dots([base, stencil({blend: 'brighten'}, true)]);
     expect(outside.filter((dot) => dot.x < -0.5)).toHaveLength(0);
+    expect(outside.length).toBeGreaterThan(100);
   });
 
-  it('moves and scales the mask on its own', () => {
-    // Half a unit tall (so one unit wide) and centred at x = 0.75: dark from x = 0.25,
-    // fading out between the two pixel centres (0.5 to 1).
-    const moved = dots(withMask({keep: 'inside', x: 0.75, height: 0.5}));
-    expect(moved.filter((dot) => dot.x < 0.2 || dot.x > 1 || Math.abs(dot.y) > 0.26)).toHaveLength(0);
-    expect(moved.length).toBeGreaterThan(20);
+  it('darken adds the picture, normal covers what is below', () => {
+    const empty: Layer = {ink: 'a', source: {type: 'linear', angle: 0, from: 9, to: 10}};
+    const added = dots([empty, stencil({blend: 'darken'})]);
+    expect(added.filter((dot) => dot.x > 0.5)).toHaveLength(0);
+    expect(added.length).toBeGreaterThan(100);
+    const covered = dots([base, stencil({blend: 'normal'})]);
+    expect(covered.map(key)).toEqual(dots([stencil()]).map(key));
   });
 
-  it('lets some density through below full strength, and does nothing without a bitmap', () => {
-    const full = dots(base).filter((dot) => dot.x > 0.5).length;
-    const half = dots(withMask({keep: 'inside', strength: 0.5})).filter((dot) => dot.x > 0.5).length;
+  it('opacity lets part of what is below through', () => {
+    const full = dots([base]).filter((dot) => dot.x > 0.5).length;
+    const half = dots([base, stencil({blend: 'brighten', opacity: 0.5})]).filter((dot) => dot.x > 0.5).length;
     expect(half).toBeGreaterThan(0.3 * full);
     expect(half).toBeLessThan(0.7 * full);
-    for (const keep of ['inside', 'outside']) {
-      const missing = {...withMask({keep}), images: {}};
-      expect(dots(missing).map(key)).toEqual(dots(base).map(key));
-    }
+  });
+
+  it('a layer without a blend mode combines by the ink\'s blend, as before', () => {
+    const screened = densitiesAt([base, base], 0, 0, 'screen').a;
+    expect(screened).toBe(1);
   });
 });

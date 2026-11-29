@@ -33,7 +33,7 @@ export type Source =
    * (and opaque) pixels are dense, light or transparent ones empty, or the
    * other way round with `invert`. Centred on `x`, `y` and `height` pattern
    * units tall (2, the default, is the full height of the canvas), with its
-   * own aspect ratio; 0 outside it.
+   * own aspect ratio. Outside it reads as blank paper (0, or 1 inverted).
    */
   | {type: 'image'; image: string; x?: number; y?: number; height?: number; invert?: boolean; gamma?: number};
 
@@ -84,7 +84,19 @@ export type Layer = {
   warps?: Warp[];
   /** Multiplies this layer's density. */
   gain?: number;
+  /**
+   * How this layer combines with the ink's layers before it, as in an image
+   * editor with dark = dense: "normal" covers them, "darken" keeps the denser
+   * of the two (adds dots), "brighten" the sparser (removes dots: a black
+   * shape on white then works as a stencil). Unset, the ink's `blend`
+   * applies. The ink's first layer is its base and ignores this.
+   */
+  blend?: LayerBlend;
+  /** How much of this layer shows over the ones before it, 0–1. */
+  opacity?: number;
 };
+
+export type LayerBlend = 'normal' | 'darken' | 'brighten';
 
 /**
  * An ink's colour and, optionally, its own dot settings. Anything left out
@@ -92,8 +104,6 @@ export type Layer = {
  */
 export type InkStyle = {
   color: string;
-  /** Cut this ink's density by shapes, after its layers combine (see InkMask). */
-  masks?: InkMask[];
   spacing?: number;
   radius?: number;
   jitter?: number;
@@ -101,22 +111,6 @@ export type InkStyle = {
   seed?: number;
   points?: 'grid' | 'blue-noise';
   blend?: Blend;
-};
-
-/**
- * A stencil for one ink: a monochrome image placed on the page (not through
- * the ink's warps), centred on `x`, `y` and `height` pattern units tall. With
- * `keep: "inside"` the ink only shows where the image is dark (or opaque),
- * with "outside" only where it is light; `strength` below 1 lets some of the
- * cut-away density through. An ink's masks multiply.
- */
-export type InkMask = {
-  image: string;
-  x?: number;
-  y?: number;
-  height?: number;
-  keep?: 'inside' | 'outside';
-  strength?: number;
 };
 
 export type StipplePattern = {
@@ -160,7 +154,7 @@ export type StipplePattern = {
 export type Densities = Record<Ink, number>;
 
 /** An ink's settings with the pattern's filled in where the ink sets none. */
-export type ResolvedInk = Required<Omit<InkStyle, 'masks'>> & {masks: InkMask[]};
+export type ResolvedInk = Required<InkStyle>;
 
 /** The colour and dot settings an ink is drawn with. */
 export function resolveInk(pattern: StipplePattern, ink: Ink): ResolvedInk {
@@ -175,7 +169,6 @@ export function resolveInk(pattern: StipplePattern, ink: Ink): ResolvedInk {
     seed: style.seed ?? pattern.seed ?? 1,
     points: style.points ?? pattern.points ?? 'grid',
     blend: style.blend ?? pattern.blend ?? 'screen',
-    masks: style.masks ?? [],
   };
 }
 
@@ -269,7 +262,8 @@ function compileSource(src: Source, images?: Record<string, StippleImage>): (x: 
       // Bilinear between pixel centres, clamped at the edges.
       const fx = (x - left) * unit - 0.5;
       const fy = (y - top) * unit - 0.5;
-      if (fx < -0.5 || fy < -0.5 || fx > w - 0.5 || fy > h - 0.5) return 0;
+      // Outside the image is blank paper: empty, or full when inverted.
+      if (fx < -0.5 || fy < -0.5 || fx > w - 0.5 || fy > h - 0.5) return invert ? shape(1) : 0;
       const i0 = Math.max(0, Math.min(w - 1, Math.floor(fx)));
       const j0 = Math.max(0, Math.min(h - 1, Math.floor(fy)));
       const i1 = Math.min(w - 1, i0 + 1);
@@ -347,40 +341,30 @@ function compileInk(
   blend: Blend,
   images?: Record<string, StippleImage>,
 ): (x: number, y: number) => number {
-  const parts = layers.filter((layer) => layer.ink === ink).map((layer) => compileLayer(layer, images));
+  const own = layers.filter((layer) => layer.ink === ink);
+  const parts = own.map((layer) => compileLayer(layer, images));
   if (parts.length === 0) return () => 0;
+  const modes = own.map((layer) => layer.blend);
+  const opacities = own.map((layer) => clamp01(layer.opacity ?? 1));
   return (x, y) => {
-    let d = parts[0](x, y);
+    let d = parts[0](x, y) * opacities[0];
     for (let i = 1; i < parts.length; i++) {
       const v = parts[i](x, y);
-      d = blend === 'screen' ? 1 - (1 - d) * (1 - v) : blend === 'max' ? Math.max(d, v) : d * v;
+      const mode = modes[i];
+      const r =
+        mode === 'normal'
+          ? v
+          : mode === 'darken'
+            ? Math.max(d, v)
+            : mode === 'brighten'
+              ? Math.min(d, v)
+              : blend === 'screen'
+                ? 1 - (1 - d) * (1 - v)
+                : blend === 'max'
+                  ? Math.max(d, v)
+                  : d * v;
+      d = opacities[i] === 1 ? r : d + (r - d) * opacities[i];
     }
-    return d;
-  };
-}
-
-/** Applies an ink's masks to its density function. */
-export function masked(
-  density: (x: number, y: number) => number,
-  masks: InkMask[],
-  images?: Record<string, StippleImage>,
-): (x: number, y: number) => number {
-  // A mask whose image isn't loaded (yet) cuts nothing.
-  const usable = masks.filter((mask) => images?.[mask.image]?.width);
-  if (!usable.length) return density;
-  const parts = usable.map((mask) => {
-    const read = compileSource({type: 'image', image: mask.image, x: mask.x, y: mask.y, height: mask.height}, images);
-    const outside = mask.keep === 'outside';
-    const strength = mask.strength ?? 1;
-    // How much density passes where the mask image reads m (0 light … 1 dark).
-    return (x: number, y: number) => {
-      const m = read(x, y);
-      return 1 - strength * (outside ? m : 1 - m);
-    };
-  });
-  return (x, y) => {
-    let d = density(x, y);
-    for (let i = 0; i < parts.length && d > 0; i++) d *= parts[i](x, y);
     return d;
   };
 }
@@ -435,7 +419,7 @@ export function stipple(
   const styles = names.map((name) => resolveInk(pattern, name));
   const used = new Set(layers.map((layer) => layer.ink));
   const inks = names.map((name, k) =>
-    used.has(name) ? masked(compileInk(layers, name, styles[k].blend, pattern.images), styles[k].masks, pattern.images) : undefined,
+    used.has(name) ? compileInk(layers, name, styles[k].blend, pattern.images) : undefined,
   );
   // One pass per ink, each on its own points ("a" is pass 0, "b" pass 1) ...
   const passes = pattern.sampling === 'shared' ? [-1] : names.map((_, index) => index);

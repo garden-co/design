@@ -25,7 +25,7 @@ export type Source =
  * (and opaque) pixels are dense, light or transparent ones empty, or the
  * other way round with `invert`. Centred on `x`, `y` and `height` pattern
  * units tall (2, the default, is the full height of the canvas), with its
- * own aspect ratio; 0 outside it.
+ * own aspect ratio. Outside it reads as blank paper (0, or 1 inverted).
  */
  | {
     type: 'image';
@@ -91,15 +91,24 @@ export type Layer = {
     warps?: Warp[];
     /** Multiplies this layer's density. */
     gain?: number;
+    /**
+     * How this layer combines with the ink's layers before it, as in an image
+     * editor with dark = dense: "normal" covers them, "darken" keeps the denser
+     * of the two (adds dots), "brighten" the sparser (removes dots: a black
+     * shape on white then works as a stencil). Unset, the ink's `blend`
+     * applies. The ink's first layer is its base and ignores this.
+     */
+    blend?: LayerBlend;
+    /** How much of this layer shows over the ones before it, 0–1. */
+    opacity?: number;
 };
+export type LayerBlend = 'normal' | 'darken' | 'brighten';
 /**
  * An ink's colour and, optionally, its own dot settings. Anything left out
  * falls back to the pattern's setting of the same name.
  */
 export type InkStyle = {
     color: string;
-    /** Cut this ink's density by shapes, after its layers combine (see InkMask). */
-    masks?: InkMask[];
     spacing?: number;
     radius?: number;
     jitter?: number;
@@ -107,21 +116,6 @@ export type InkStyle = {
     seed?: number;
     points?: 'grid' | 'blue-noise';
     blend?: Blend;
-};
-/**
- * A stencil for one ink: a monochrome image placed on the page (not through
- * the ink's warps), centred on `x`, `y` and `height` pattern units tall. With
- * `keep: "inside"` the ink only shows where the image is dark (or opaque),
- * with "outside" only where it is light; `strength` below 1 lets some of the
- * cut-away density through. An ink's masks multiply.
- */
-export type InkMask = {
-    image: string;
-    x?: number;
-    y?: number;
-    height?: number;
-    keep?: 'inside' | 'outside';
-    strength?: number;
 };
 export type StipplePattern = {
     layers: Layer[];
@@ -162,9 +156,7 @@ export type StipplePattern = {
 };
 export type Densities = Record<Ink, number>;
 /** An ink's settings with the pattern's filled in where the ink sets none. */
-export type ResolvedInk = Required<Omit<InkStyle, 'masks'>> & {
-    masks: InkMask[];
-};
+export type ResolvedInk = Required<InkStyle>;
 /** The colour and dot settings an ink is drawn with. */
 export declare function resolveInk(pattern: StipplePattern, ink: Ink): ResolvedInk;
 /** An ink's colour. */
@@ -180,8 +172,6 @@ export declare function layerAt(layer: Layer, x: number, y: number, images?: Rec
  */
 export declare function imageDensities(width: number, height: number, rgba: ArrayLike<number>): StippleImage;
 export type Blend = 'screen' | 'max' | 'multiply';
-/** Applies an ink's masks to its density function. */
-export declare function masked(density: (x: number, y: number) => number, masks: InkMask[], images?: Record<string, StippleImage>): (x: number, y: number) => number;
 /**
  * Ink densities (0–1 each) at a page point in pattern units, centre at the
  * origin. Layers of the same ink combine by `blend`: "screen" overlays them
