@@ -2,7 +2,7 @@ import {useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Heading} from '@astryxdesign/core/Heading';
 import {Text} from '@astryxdesign/core/Text';
-import {zip} from '../zip';
+import {unzip, zip} from '../zip';
 import {
   drawStipple,
   drawStipplePlates,
@@ -28,7 +28,8 @@ import {
 
 // The stipple generator: every setting belongs to one ink (its colour, its
 // dots, and the layers it reads its density from), except the few that are
-// about the whole picture (preset, sampling, aspect, background).
+// about the whole picture (preset, sampling, size, background). The whole
+// state, images included, saves to and opens from one .zip.
 
 const presets: Record<string, StipplePattern> = {
   stripes: stripePattern,
@@ -250,8 +251,25 @@ function placeholderImages(): Record<string, StippleImage> {
 
 /* ---------- Export ---------- */
 
-/** Exports are this many pixels tall; the width follows the aspect. */
-const EXPORT_HEIGHT = 3000;
+/** The picture's size in pixels: what exports are drawn at, and the preview's shape. */
+type Size = {width: number; height: number};
+const DEFAULT_SIZE: Size = {width: 3300, height: 3000};
+
+/** Aspect ratios offered for the picture, width : height. */
+const aspectPresets: [string, number][] = [
+  ['1 : 1', 1],
+  ['4 : 5 (portrait)', 4 / 5],
+  ['3 : 4 (portrait)', 3 / 4],
+  ['2 : 3 (portrait)', 2 / 3],
+  ['9 : 16 (portrait)', 9 / 16],
+  ['A paper, portrait', 1 / Math.SQRT2],
+  ['5 : 4', 5 / 4],
+  ['4 : 3', 4 / 3],
+  ['3 : 2', 3 / 2],
+  ['16 : 9', 16 / 9],
+  ['2 : 1', 2],
+  ['A paper, landscape', Math.SQRT2],
+];
 
 function download(blob: Blob, name: string) {
   const link = document.createElement('a');
@@ -272,8 +290,8 @@ const plateName = (pattern: StipplePattern, ink: string) =>
  * Downloads one PNG per ink (the given inks, or all of them in a zip), each
  * on a transparent background and registered with the full export.
  */
-async function exportPlates(pattern: StipplePattern, aspect: number, only?: string) {
-  const plates = drawStipplePlates(pattern, Math.round(EXPORT_HEIGHT * aspect), EXPORT_HEIGHT);
+async function exportPlates(pattern: StipplePattern, size: Size, only?: string) {
+  const plates = drawStipplePlates(pattern, size.width, size.height);
   if (only) return download(await pngOf(plates[only]), plateName(pattern, only));
   const files = await Promise.all(
     Object.entries(plates).map(async ([ink, canvas]) => ({
@@ -282,6 +300,85 @@ async function exportPlates(pattern: StipplePattern, aspect: number, only?: stri
     })),
   );
   download(zip(files), 'stipple-inks.zip');
+}
+
+/* ---------- Saving and opening ---------- */
+
+/** What a saved .zip holds besides the images (images/<name>.png). */
+type Project = {
+  format: 'stipple-project';
+  version: 1;
+  pattern: StipplePattern;
+  size: Size;
+  background: Background;
+  /** The file each image was picked from, for the labels. */
+  imageNames: Record<string, string>;
+};
+
+/** An image's densities as a greyscale PNG (dark = dense), which reads back exactly. */
+function imagePng(image: StippleImage): Promise<Blob> {
+  const canvas = document.createElement('canvas');
+  canvas.width = image.width;
+  canvas.height = image.height;
+  const ctx = canvas.getContext('2d')!;
+  const pixels = ctx.createImageData(image.width, image.height);
+  for (let k = 0; k < image.width * image.height; k++) {
+    const grey = 255 - image.data[k];
+    pixels.data.set([grey, grey, grey, 255], 4 * k);
+  }
+  ctx.putImageData(pixels, 0, 0);
+  return pngOf(canvas);
+}
+
+async function pngImage(bytes: Uint8Array): Promise<StippleImage> {
+  const bitmap = await createImageBitmap(new Blob([bytes as BlobPart], {type: 'image/png'}));
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const ctx = canvas.getContext('2d', {willReadFrequently: true})!;
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  return imageDensities(canvas.width, canvas.height, ctx.getImageData(0, 0, canvas.width, canvas.height).data);
+}
+
+/** Every image name the pattern reads, from layers and masks. */
+const imagesUsed = (pattern: StipplePattern) => [
+  ...new Set([
+    ...pattern.layers.flatMap((layer) => (layer.source.type === 'image' ? [layer.source.image] : [])),
+    ...Object.keys(pattern.inks).flatMap((ink) => resolveInk(pattern, ink).masks.map((mask) => mask.image)),
+  ]),
+];
+
+async function saveProject(project: Omit<Project, 'format' | 'version'>, images: Record<string, StippleImage>) {
+  const encoder = new TextEncoder();
+  const used = imagesUsed(project.pattern).filter((name) => images[name]);
+  const files = [
+    {
+      name: 'project.json',
+      data: encoder.encode(JSON.stringify({format: 'stipple-project', version: 1, ...project} satisfies Project, null, 2)),
+    },
+    ...(await Promise.all(
+      used.map(async (name) => ({
+        name: `images/${encodeURIComponent(name)}.png`,
+        data: new Uint8Array(await (await imagePng(images[name])).arrayBuffer()),
+      })),
+    )),
+  ];
+  download(zip(files), 'stipple-project.zip');
+}
+
+async function openProject(file: File): Promise<{project: Project; images: Record<string, StippleImage>}> {
+  const files = await unzip(await file.arrayBuffer());
+  const json = files.get('project.json');
+  if (!json) throw new Error('No project.json in this zip');
+  const project = JSON.parse(new TextDecoder().decode(json)) as Project;
+  if (project.format !== 'stipple-project') throw new Error('Not a stipple project');
+  const images: Record<string, StippleImage> = {};
+  for (const [path, bytes] of files) {
+    const match = /^images\/(.+)\.png$/.exec(path);
+    if (match) images[decodeURIComponent(match[1])] = await pngImage(bytes);
+  }
+  return {project, images};
 }
 
 /* ---------- Controls ---------- */
@@ -314,6 +411,29 @@ function Slider({
         step={step}
         value={value}
         onChange={(event) => onChange(Number(event.target.value))}
+      />
+    </label>
+  );
+}
+
+function NumberField({label, value, onChange}: {label: string; value: number; onChange: (value: number) => void}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  return (
+    <label className="ks-stipple-field ks-stipple-number">
+      <Text size="sm">{label}</Text>
+      <input
+        type="number"
+        className="ks-stipple-hex"
+        min={1}
+        max={20000}
+        value={draft}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          const n = Math.round(Number(event.target.value));
+          if (n >= 16 && n <= 20000) onChange(n);
+        }}
+        onBlur={() => setDraft(String(value))}
       />
     </label>
   );
@@ -515,6 +635,12 @@ function LayerControls({
         ]}
         onChange={(kind) => commit(setSourceKind(pattern, index, kind))}
       />
+      {source.type !== 'linear' && (
+        <>
+          <Slider label="X" value={source.x ?? 0} min={-3} max={3} step={0.005} onChange={(x) => set({x})} />
+          <Slider label="Y" value={source.y ?? 0} min={-1.5} max={1.5} step={0.005} onChange={(y) => set({y})} />
+        </>
+      )}
       {source.type === 'radial' && (
         <>
           <Slider label="Radius" value={source.radius} min={0.1} max={4} step={0.05} onChange={(radius) => set({radius})} />
@@ -761,7 +887,11 @@ function InkCard({
 export function StipplePage() {
   const [background, setBackground] = useState<Background>('dark');
   const [source, setSource] = useState(() => JSON.stringify(withBrandInks(stripePattern, 'dark'), null, 2));
-  const [aspect, setAspect] = useState(1.1);
+  const [size, setSize] = useState<Size>(DEFAULT_SIZE);
+  const aspect = size.width / size.height;
+  /** Keeps the height and sets the width for an aspect ratio. */
+  const setAspect = (ratio: number) => setSize((s) => ({...s, width: Math.round(s.height * ratio)}));
+  const [projectError, setProjectError] = useState<string | null>(null);
   const lastGood = useRef(withBrandInks(stripePattern, 'dark'));
   const {pattern, error} = useMemo(() => {
     try {
@@ -787,7 +917,7 @@ export function StipplePage() {
     setImages((current) => ({...current, [name]: image}));
     setImageNames((current) => ({...current, [name]: file.name}));
     // The first image picked sets the picture's shape.
-    if (!Object.keys(imageNames).length) setAspect(Math.min(2.5, Math.max(0.4, Math.round((image.width / image.height) * 20) / 20)));
+    if (!Object.keys(imageNames).length) setAspect(image.width / image.height);
   };
 
   const moveCentre = (index: number, x: number, y: number) =>
@@ -808,12 +938,28 @@ export function StipplePage() {
   const exportPng = () =>
     run(async () => {
       const canvas = document.createElement('canvas');
-      canvas.height = EXPORT_HEIGHT;
-      canvas.width = Math.round(EXPORT_HEIGHT * aspect);
+      canvas.width = size.width;
+      canvas.height = size.height;
       drawStipple(canvas, drawn);
       download(await pngOf(canvas), 'stipple.png');
     });
-  const exportInk = (ink?: string) => run(() => exportPlates(drawn, aspect, ink));
+  const exportInk = (ink?: string) => run(() => exportPlates(drawn, size, ink));
+  const save = () => run(() => saveProject({pattern, size, background, imageNames}, images));
+  const open = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const {project, images: opened} = await openProject(file);
+      setImages(opened);
+      setImageNames(project.imageNames ?? {});
+      setSize(project.size ?? DEFAULT_SIZE);
+      setBackground(project.background ?? 'dark');
+      lastGood.current = project.pattern;
+      setSource(JSON.stringify(project.pattern, null, 2));
+      setProjectError(null);
+    } catch (error) {
+      setProjectError(`Couldn't open ${file.name}: ${(error as Error).message}`);
+    }
+  };
 
   const inks = Object.keys(pattern.inks);
   const layerProps = {images, imageNames, onPickImage: (n: string, f: File | undefined) => void pickImage(n, f), commit};
@@ -865,14 +1011,33 @@ export function StipplePage() {
           />
           <Button label="Copy JSON" variant="secondary" onClick={() => navigator.clipboard.writeText(source)} />
         </div>
+        <div className="ks-stipple-row">
+          <Button label="Save project (.zip)" variant="secondary" isDisabled={exporting} onClick={save} />
+          <label className="ks-stipple-open">
+            <Text size="sm">Open project</Text>
+            <input
+              type="file"
+              accept=".zip,application/zip"
+              onChange={(event) => {
+                void open(event.target.files?.[0]);
+                event.target.value = '';
+              }}
+            />
+          </label>
+        </div>
+        {projectError && (
+          <Text as="p" display="block" color="secondary">
+            {projectError}
+          </Text>
+        )}
         <Text as="p" display="block" color="secondary">
           Each ink has its own colour, dots and layers. A layer reads its density from a radial or linear gradient or
           a monochrome image (dark or opaque = dense), optionally seen through fluted glass; an ink's layers combine,
           then its masks (image or SVG shapes with their own position and size: the square handles) keep its dots
           inside or outside each shape. Later inks paint over earlier ones. Drag the numbered handles to move a layer's
-          centre. One pattern unit is half the image height. Exports are 3000 px tall with a transparent background,
+          centre. One pattern unit is half the image height. Exports are drawn at the picture's size with a transparent background,
           as one PNG, or one PNG per ink (a zip, or from an ink's card) that line up exactly when stacked. Images are
-          not part of the JSON.
+          not part of the JSON, but "Save project" keeps everything (JSON, images, masks, size) in one .zip.
         </Text>
       </div>
       <div className="ks-stipple-column">
@@ -892,7 +1057,25 @@ export function StipplePage() {
             ]}
             onChange={(sampling) => commit({...pattern, sampling})}
           />
-          <Slider label="Aspect" value={aspect} min={0.4} max={2.5} step={0.05} onChange={setAspect} />
+          <Select
+            label="Aspect ratio"
+            value={aspectPresets.find(([, r]) => Math.abs(r - aspect) < 0.002)?.[0] ?? 'custom'}
+            options={['custom', ...aspectPresets.map(([name]) => name)]}
+            onChange={(name) => {
+              const preset = aspectPresets.find(([n]) => n === name);
+              if (preset) setAspect(preset[1]);
+            }}
+          />
+          <div className="ks-stipple-row">
+            <NumberField label="Width (px)" value={size.width} onChange={(width) => setSize((s) => ({...s, width}))} />
+            <NumberField label="Height (px)" value={size.height} onChange={(height) => setSize((s) => ({...s, height}))} />
+            <Button
+              label="Swap"
+              size="sm"
+              variant="secondary"
+              onClick={() => setSize((s) => ({width: s.height, height: s.width}))}
+            />
+          </div>
           <div className="ks-stipple-row">
             {(Object.keys(backgrounds) as Background[]).map((name) => (
               <Button

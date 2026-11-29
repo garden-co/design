@@ -608,3 +608,14 @@ body {
   background: rgba(0, 0, 0, 0.6);
   color: #fff;
 }
+.ks-stipple-number .ks-stipple-hex {
+  width: 10ch;
+}
+.ks-stipple-row:has(> .ks-stipple-number) {
+  align-items: flex-end;
+}
+.ks-stipple-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
